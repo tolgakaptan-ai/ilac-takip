@@ -22,13 +22,15 @@ const ui = { view: 'today', day: today(), filter: 'all', histProfile: 'all' };
 function load() {
   try {
     const s = JSON.parse(localStorage.getItem(STORE_KEY));
-    if (s && Array.isArray(s.profiles)) return Object.assign({ meds: [], logs: {}, snoozes: {} }, s);
+    if (s && Array.isArray(s.profiles)) return Object.assign({ meds: [], logs: {}, snoozes: {}, share: null, follows: [] }, s);
   } catch (e) { /* bozuk veri: sıfırdan başla */ }
-  return { profiles: [], meds: [], logs: {}, snoozes: {} };
+  return { profiles: [], meds: [], logs: {}, snoozes: {}, share: null, follows: [] };
 }
+function persist() { localStorage.setItem(STORE_KEY, JSON.stringify(S)); }
 function save() {
-  localStorage.setItem(STORE_KEY, JSON.stringify(S));
+  persist();
   scheduleSoon();
+  shareSoon();
 }
 function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
 
@@ -61,15 +63,20 @@ function scheduledOn(m, d) {
   return !m.days || m.days.length === 0 || m.days.includes(d.getDay());
 }
 
-function dosesFor(d, filter) {
+function dosesFor(d, filter) { return dosesFrom(S.meds, S.logs, d, filter); }
+
+/* meds/logs hem kendi verimiz hem de aileden gelen anlık görüntü olabilir.
+   logs değeri {status} nesnesi ya da kısaltılmış 't' / 's' olabilir. */
+function dosesFrom(meds, logs, d, filter) {
   const out = [];
-  for (const m of S.meds) {
+  for (const m of meds) {
     if (filter !== 'all' && m.profileId !== filter) continue;
     if (!scheduledOn(m, d)) continue;
     for (const t of m.times) {
       const key = doseKey(m.id, d, t);
-      const log = S.logs[key];
-      out.push({ key, med: m, time: t, at: atTime(d, t), status: log ? log.status : null });
+      const log = logs[key];
+      const status = !log ? null : typeof log === 'string' ? (log === 't' ? 'taken' : 'skipped') : log.status;
+      out.push({ key, med: m, time: t, at: atTime(d, t), status });
     }
   }
   return out.sort((a, b) => a.time.localeCompare(b.time) || a.med.name.localeCompare(b.med.name, 'tr'));
@@ -121,8 +128,8 @@ const view = $('#view');
 function render() {
   document.querySelectorAll('.tabbar button').forEach(b => b.classList.toggle('active', b.dataset.view === ui.view));
   $('#topActions').innerHTML = '';
-  if (S.profiles.length === 0) return renderWelcome();
-  ({ today: renderToday, meds: renderMeds, history: renderHistory, settings: renderSettings })[ui.view]();
+  if (S.profiles.length === 0 && ui.view !== 'family') return renderWelcome();
+  ({ today: renderToday, meds: renderMeds, history: renderHistory, family: renderFamily, settings: renderSettings })[ui.view]();
 }
 
 function profileChips(current, attr) {
@@ -314,6 +321,7 @@ async function renderSettings() {
       <div class="spacer"></div>
       <button class="btn secondary sm" data-action="addProfile">+ Kişi ekle</button>
     </div>
+    ${shareSection()}
     ${notif}
     <div class="section-title">Hakkında</div>
     <div class="card small muted">Tüm bilgiler yalnızca bu telefonda saklanır, internete gönderilmez. Uygulamayı silerseniz kayıtlar da silinir.
@@ -470,12 +478,46 @@ document.querySelector('.tabbar').onclick = e => {
   ui.view = b.dataset.view;
   if (ui.view === 'today') ui.day = today();
   render(); window.scrollTo(0, 0);
+  if (ui.view === 'family') refreshFollows();
 };
 
 document.addEventListener('click', e => {
-  const t = e.target.closest('[data-take],[data-skip],[data-undo],[data-day],[data-filter],[data-hist],[data-goto],[data-edit],[data-restock],[data-profile],[data-ics],[data-action]');
+  const t = e.target.closest('[data-take],[data-skip],[data-undo],[data-day],[data-filter],[data-hist],[data-goto],[data-edit],[data-restock],[data-profile],[data-ics],[data-action],[data-unfollow],[data-shareprof]');
   if (!t) return;
   const ds = t.dataset;
+  if (ds.shareprof) {
+    if (S.share) {
+      const ids = new Set(S.share.profileIds);
+      t.checked ? ids.add(ds.shareprof) : ids.delete(ds.shareprof);
+      S.share.profileIds = [...ids]; persist(); shareSoon();
+    }
+    return;
+  }
+  if (ds.unfollow) {
+    const f = S.follows.find(x => x.id === ds.unfollow);
+    if (f && confirm(`“${f.label}” takipten çıkarılsın mı?`)) { S.follows = S.follows.filter(x => x !== f); persist(); render(); }
+    return;
+  }
+  if (ds.action === 'refreshFam') { toast('Yenileniyor…'); refreshFollows(); return; }
+  if (ds.action === 'addFollow') return followForm();
+  if (ds.action === 'createShare') {
+    const ids = [...document.querySelectorAll('[data-shareprof]')].filter(c => c.checked).map(c => c.dataset.shareprof);
+    if (!ids.length) return toast('Önce paylaşılacak kişiyi seçin');
+    S.share = { key: newShareKey(), profileIds: ids, lastPub: 0 };
+    persist(); render();
+    publishShare().then(ok => { if (ui.view === 'settings') render(); toast(ok ? 'Aile kodu hazır, gönderebilirsiniz' : 'Kod hazır; internet gelince bilgiler gönderilecek'); });
+    return;
+  }
+  if (ds.action === 'copyCode') {
+    const ta = $('#shareCode'); ta.select();
+    (navigator.clipboard ? navigator.clipboard.writeText(ta.value) : Promise.reject()).then(() => toast('Kopyalandı'), () => { document.execCommand('copy'); toast('Kopyalandı'); });
+    return;
+  }
+  if (ds.action === 'pubNow') { toast('Gönderiliyor…'); publishShare().then(ok => { toast(ok ? 'Gönderildi' : 'Gönderilemedi, internet bağlantısını kontrol edin'); render(); }); return; }
+  if (ds.action === 'stopShare') {
+    if (!confirm('Paylaşım durdurulsun mu? Aile üyeleri artık yeni bilgi göremez; tekrar paylaşmak için yeni kod gerekir.')) return;
+    stopShare().then(render); return;
+  }
   if (ds.restock) { e.stopPropagation(); return restockForm(med(ds.restock)); }
   if (ds.take) { setStatus(ds.take, 'taken'); render(); }
   else if (ds.skip) { setStatus(ds.skip, 'skipped'); render(); }
@@ -502,12 +544,16 @@ function toast(msg) {
 
 /* Uygulama açıkken: dakikada bir ekranı tazele (gecikme / zamanı geldi durumları için) */
 setInterval(() => { if (ui.view === 'today' && $('#modal').classList.contains('hidden')) render(); }, 60e3);
+setInterval(() => { if (ui.view === 'family' && document.visibilityState === 'visible') refreshFollows(); }, 120e3);
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
   S = load(); // bildirim eylemi arka planda değiştirmiş olabilir
   if (ui.view === 'today' && $('#modal').classList.contains('hidden')) render();
+  if (ui.view === 'family') refreshFollows();
   scheduleSoon();
+  shareMaybe();
 });
+window.addEventListener('online', shareMaybe);
 
 /* ---------- Android yerel bildirimleri ---------- */
 function hashId(s) { let h = 0; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0; return (Math.abs(h) % 2000000000) + 1000; }
@@ -668,9 +714,261 @@ function downloadIcs(profileId) {
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
+/* ---------- Aile paylaşımı (ntfy.sh üzerinden, uçtan uca şifreli) ----------
+   Paylaşan telefon, seçtiği kişilerin ilaç planını + son 7 günlük kayıtlarını + stoklarını
+   AES-GCM ile şifreleyip ntfy.sh'deki gizli bir kanala yazar. Kanal adı ve anahtar "aile kodu"ndan türetilir;
+   sunucu yalnızca okunamaz metin görür. ntfy mesajları 12 saat sakladığı için aynı görüntünün kopyaları
+   10'ar saat arayla ileri tarihli de gönderilir; böylece telefon 3 gün çevrimdışı kalsa da son durum okunabilir. */
+const NTFY = 'https://ntfy.sh';
+const CODE_PREFIX = 'ILAC-';
+const SNAP_DELAYS_H = [0, 10, 20, 30, 40, 50, 60, 70];   // ntfy en fazla 3 gün ileri tarih kabul eder
+const REPUBLISH_MS = 8 * 3600e3;                         // değişiklik olmasa da 8 saatte bir tazele
+
+const b64u = {
+  enc: buf => { let s = ''; for (const b of new Uint8Array(buf)) s += String.fromCharCode(b); return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); },
+  dec: str => { const s = str.replace(/-/g, '+').replace(/_/g, '/'); return Uint8Array.from(atob(s + '==='.slice((s.length + 3) % 4)), c => c.charCodeAt(0)); }
+};
+function newShareKey() { return b64u.enc(crypto.getRandomValues(new Uint8Array(32))); }
+function codeFromKey(key) { return CODE_PREFIX + key; }
+function keyFromCode(code) {
+  const k = String(code || '').trim().replace(/\s+/g, '').replace(new RegExp('^' + CODE_PREFIX, 'i'), '');
+  try { return /^[A-Za-z0-9_-]{43}$/.test(k) && b64u.dec(k).length === 32 ? k : null; } catch (e) { return null; }
+}
+async function topicFor(key) {
+  const h = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('ilac-takip-kanal:' + key)));
+  return 'it_' + [...h.slice(0, 12)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+function aesKey(key) { return crypto.subtle.importKey('raw', b64u.dec(key), 'AES-GCM', false, ['encrypt', 'decrypt']); }
+async function pipeBytes(bytes, stream) { return new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(stream)).arrayBuffer()); }
+async function seal(key, obj) {
+  let data = new TextEncoder().encode(JSON.stringify(obj)), z = 0;
+  if (window.CompressionStream) { data = await pipeBytes(data, new CompressionStream('deflate-raw')); z = 1; }
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await aesKey(key), data);
+  return `v1.${z}.${b64u.enc(iv)}.${b64u.enc(ct)}`;
+}
+async function unseal(key, text) {
+  const [v, z, iv, ct] = text.split('.');
+  if (v !== 'v1') throw new Error('Bilinmeyen biçim');
+  let data = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64u.dec(iv) }, await aesKey(key), b64u.dec(ct)));
+  if (z === '1') data = await pipeBytes(data, new DecompressionStream('deflate-raw'));
+  return JSON.parse(new TextDecoder().decode(data));
+}
+
+function buildSnapshot(days) {
+  const pids = S.share.profileIds;
+  const meds = S.meds.filter(m => pids.includes(m.profileId));
+  const ids = new Set(meds.map(m => m.id));
+  const from = ymd(addDays(today(), -(days - 1)));
+  const logs = {};
+  for (const [k, v] of Object.entries(S.logs)) {
+    const { medId, date } = parseKey(k);
+    if (ids.has(medId) && date >= from) logs[k] = v.status === 'taken' ? 't' : 's';
+  }
+  return {
+    ts: Date.now(),
+    profiles: S.profiles.filter(p => pids.includes(p.id)).map(({ id, name, color }) => ({ id, name, color })),
+    meds: meds.map(({ id, profileId, name, dose, times, days, startDate, endDate, stock, perDose, lowAt, active }) =>
+      ({ id, profileId, name, dose, times, days, startDate, endDate, stock, perDose, lowAt, active })),
+    logs
+  };
+}
+
+let shareTimer = null;
+function shareSoon() {
+  if (!S.share || !S.share.profileIds.length) return;
+  S.share.dirty = true; persist();
+  clearTimeout(shareTimer); shareTimer = setTimeout(publishShare, 2500);
+}
+async function publishShare() {
+  const sh = S.share;
+  if (!sh || !sh.profileIds.length || !navigator.onLine) return false;
+  try {
+    const topic = await topicFor(sh.key);
+    let body = await seal(sh.key, buildSnapshot(7));
+    if (body.length > 3900) body = await seal(sh.key, buildSnapshot(2)); // ntfy mesaj sınırı 4096 bayt
+    for (let i = 0; i < SNAP_DELAYS_H.length; i++) {
+      const headers = { 'X-Sequence-ID': 's' + i };
+      if (SNAP_DELAYS_H[i]) headers['X-Delay'] = SNAP_DELAYS_H[i] + 'h';
+      const r = await fetch(`${NTFY}/${topic}`, { method: 'POST', body, headers });
+      if (!r.ok) throw new Error('ntfy ' + r.status);
+    }
+    S.share.lastPub = Date.now(); S.share.dirty = false; S.share.error = null; persist();
+    return true;
+  } catch (e) {
+    console.error('Paylaşım gönderilemedi', e);
+    if (S.share) { S.share.error = String(e.message || e); persist(); }
+    return false;
+  }
+}
+function shareMaybe() {
+  if (S.share && S.share.profileIds.length && (S.share.dirty || Date.now() - (S.share.lastPub || 0) > REPUBLISH_MS)) publishShare();
+}
+async function stopShare() {
+  const key = S.share && S.share.key;
+  S.share = null; persist();
+  if (!key) return;
+  try { // sunucudaki kopyaları da sil
+    const topic = await topicFor(key);
+    await Promise.all(SNAP_DELAYS_H.map((_, i) => fetch(`${NTFY}/${topic}/s${i}`, { method: 'DELETE' })));
+  } catch (e) { console.error(e); }
+}
+
+async function fetchFollow(f) {
+  const topic = await topicFor(f.key);
+  const r = await fetch(`${NTFY}/${topic}/json?poll=1&since=all`, { cache: 'no-store' });
+  if (!r.ok) throw new Error('ntfy ' + r.status);
+  const lines = (await r.text()).split('\n').filter(Boolean);
+  let best = f.data || null;
+  for (const line of lines) {
+    let m; try { m = JSON.parse(line); } catch (e) { continue; }
+    if (m.event !== 'message' || !m.message || !m.message.startsWith('v1.')) continue;
+    try { const d = await unseal(f.key, m.message); if (!best || d.ts > best.ts) best = d; } catch (e) { /* başka anahtar / bozuk */ }
+  }
+  f.data = best; f.fetchedAt = Date.now(); f.error = null;
+}
+let followBusy = false;
+async function refreshFollows() {
+  if (followBusy || !S.follows.length) return;
+  followBusy = true;
+  await Promise.all(S.follows.map(f => fetchFollow(f).catch(e => { f.error = 'Bağlanılamadı'; console.error(e); })));
+  followBusy = false;
+  persist();
+  if (ui.view === 'family' && $('#modal').classList.contains('hidden')) render();
+}
+
+function ago(ts) {
+  const m = Math.round((Date.now() - ts) / 60e3);
+  if (m < 1) return 'az önce';
+  if (m < 60) return `${m} dk önce`;
+  const h = Math.round(m / 60);
+  if (h < 24) return `${h} saat önce`;
+  return `${Math.round(h / 24)} gün önce`;
+}
+
+function renderFamily() {
+  $('#title').textContent = 'Aile';
+  $('#topActions').innerHTML = S.follows.length ? `<button class="icon-btn" data-action="refreshFam" aria-label="Yenile">↻</button>` : '';
+  if (!S.follows.length) {
+    view.innerHTML = `<div class="empty"><div class="big">👪</div>
+      <p>Güvendiğiniz aile üyelerinin ilaçlarını buradan takip edebilirsiniz.</p></div>
+      <div class="card small">
+        <ol class="steps">
+          <li>Aile üyesinin telefonunda İlaç Takip'i açın: <b>Ayarlar › Aile ile paylaş</b>.</li>
+          <li>Paylaşılacak kişiyi seçip <b>Aile kodu oluştur</b>'a basın ve kodu size göndersin.</li>
+          <li>Kodu aşağıdan ekleyin.</li>
+        </ol>
+        <button class="btn block" data-action="addFollow">+ Aile kodu ekle</button>
+      </div>`;
+    return;
+  }
+  const now = new Date(), t0 = today();
+  let html = '';
+  for (const f of S.follows) {
+    const d = f.data;
+    html += `<div class="section-title row"><span class="grow">${esc(f.label || 'Aile')}</span>
+      <button class="btn ghost sm" data-unfollow="${f.id}">Kaldır</button></div>`;
+    if (!d) {
+      html += `<div class="card small muted">${f.error ? '⚠️ ' + f.error + '. İnternet bağlantısını kontrol edin.' : 'Henüz bilgi gelmedi. Aile üyesinin telefonunda uygulama bir kez açılmalı ve internete bağlı olmalı.'}</div>`;
+      continue;
+    }
+    const stale = Date.now() - d.ts > 26 * 3600e3;
+    html += `<div class="banner ${stale ? 'warn' : 'info'} small">Son bilgi: ${ago(d.ts)}${stale ? ' — telefon uzun süredir bilgi göndermedi' : ''}${f.error ? ' · yenilenemedi' : ''}</div>`;
+    for (const p of d.profiles) {
+      const meds = d.meds.filter(m => m.profileId === p.id);
+      const doses = dosesFrom(meds, d.logs, t0, 'all');
+      const taken = doses.filter(x => x.status === 'taken').length;
+      let tot7 = 0, ok7 = 0;
+      for (let i = 0; i < 7; i++) {
+        for (const x of dosesFrom(meds, d.logs, addDays(t0, -i), 'all')) {
+          if (x.at > now) continue;
+          tot7++; if (x.status === 'taken') ok7++;
+        }
+      }
+      html += `<div class="card">
+        <div class="row"><span class="dot" style="background:${p.color};width:14px;height:14px"></span>
+          <div class="grow"><b>${esc(p.name)}</b></div>
+          <div class="small muted">Bugün ${taken}/${doses.length}${tot7 ? ` · 7 gün %${Math.round(ok7 * 100 / tot7)}` : ''}</div></div>`;
+      for (const m of meds.filter(m => m.active)) {
+        const si = stockInfo(m);
+        if (si && si.level !== 'ok') html += `<div class="banner ${si.level === 'out' ? 'bad' : 'warn'} small">⚠️ ${esc(m.name)}: ${si.level === 'out' ? 'stok bitti' : `${fmtNum(m.stock)} kaldı (~${si.daysLeft} gün)`}</div>`;
+      }
+      if (!doses.length) html += `<div class="small muted" style="margin-top:8px">Bugün planlanmış ilaç yok.</div>`;
+      for (const x of doses) {
+        let st, cls;
+        if (x.status === 'taken') { st = '✓ İçti'; cls = 'stock-ok'; }
+        else if (x.status === 'skipped') { st = 'Atladı'; cls = 'muted'; }
+        else if (x.at > now) { st = 'Bekleniyor'; cls = 'muted'; }
+        else if (now - x.at > 30 * 60e3) { st = '✕ İşaretlenmedi'; cls = 'stock-out'; }
+        else { st = 'Zamanı geldi'; cls = 'stock-low'; }
+        html += `<div class="hist-day"><div class="d"><b>${x.time}</b></div>
+          <div class="grow">${esc(x.med.name)}<div class="small muted">${esc(x.med.dose || '')}</div></div>
+          <div class="small ${cls}" style="text-align:right">${st}</div></div>`;
+      }
+      html += `</div>`;
+    }
+  }
+  html += `<div class="spacer"></div><button class="btn secondary block" data-action="addFollow">+ Başka aile kodu ekle</button>
+    <p class="small muted">Durumlar, aile üyesinin telefonunun gönderdiği son bilgiye göredir. Telefonu kapalı ya da internetsiz ise sonradan içilen dozlar burada geç görünür.</p>`;
+  view.innerHTML = html;
+}
+
+function followForm() {
+  openModal(`<h2>Aile kodu ekle</h2>
+    <p class="small muted">Aile üyenizin gönderdiği <b>ILAC-</b> ile başlayan kodu yapıştırın.</p>
+    <label class="f" for="fwCode">Aile kodu</label>
+    <textarea id="fwCode" class="inp" rows="3" placeholder="ILAC-..." autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+    <label class="f" for="fwLabel">Bu kodun adı (isteğe bağlı)</label>
+    <input id="fwLabel" class="inp" placeholder="Örn. Annemin telefonu">
+    <div class="form-actions"><button class="btn secondary" data-action="close">Vazgeç</button><button class="btn" id="fwSave">Ekle</button></div>`);
+  $('#sheet').onclick = async e => {
+    const t = e.target.closest('button'); if (!t || t.id !== 'fwSave') return;
+    const key = keyFromCode($('#fwCode').value);
+    if (!key) return toast('Kod geçersiz. Tamamını kopyaladığınızdan emin olun.');
+    if (S.follows.some(f => f.key === key)) return toast('Bu kod zaten ekli');
+    const f = { id: uid(), key, label: $('#fwLabel').value.trim(), data: null };
+    t.disabled = true; t.textContent = 'Kontrol ediliyor…';
+    try { await fetchFollow(f); } catch (err) { f.error = 'Bağlanılamadı'; }
+    if (!f.label) f.label = f.data ? f.data.profiles.map(p => p.name).join(', ') : 'Aile';
+    S.follows.push(f); persist(); closeModal(); render();
+    toast(f.data ? `${f.label} eklendi` : 'Eklendi — bilgi gelince burada görünecek');
+  };
+}
+
+function shareSection() {
+  const sh = S.share;
+  const boxes = S.profiles.map(p => `<label class="switch" style="font-weight:500;margin:8px 0"><span><span class="dot" style="background:${p.color}"></span>${esc(p.name)}</span>
+    <input type="checkbox" data-shareprof="${p.id}" ${sh && sh.profileIds.includes(p.id) ? 'checked' : ''}></label>`).join('');
+  if (!sh) {
+    return `<div class="section-title">Aile ile paylaş</div>
+      <div class="card small">
+        <p style="margin-top:0">Güvendiğiniz bir aile üyesi, seçtiğiniz kişilerin ilaç saatlerini, içilen/atlanan dozları ve stok durumunu kendi telefonundaki İlaç Takip'te görebilir. Bilgiler şifreli gönderilir.</p>
+        ${boxes}
+        <button class="btn block" data-action="createShare">Aile kodu oluştur</button>
+      </div>`;
+  }
+  const code = codeFromKey(sh.key);
+  const msg = `İlaç Takip aile kodu:\n${code}\n\nUygulamada Aile sekmesi › Aile kodu ekle bölümüne yapıştırın.`;
+  return `<div class="section-title">Aile ile paylaş</div>
+    <div class="card small">
+      <div class="muted">Paylaşılan kişiler:</div>${boxes}
+      <label class="f">Aile kodu</label>
+      <textarea class="inp" rows="3" readonly id="shareCode" style="font-family:monospace;font-size:.82rem">${code}</textarea>
+      <div class="row" style="margin-top:8px;flex-wrap:wrap">
+        <button class="btn secondary sm" data-action="copyCode">Kopyala</button>
+        <a class="btn secondary sm" style="text-decoration:none" target="_blank" rel="noopener" href="https://wa.me/?text=${encodeURIComponent(msg)}">WhatsApp ile gönder</a>
+        <button class="btn secondary sm" data-action="pubNow">Şimdi gönder</button>
+      </div>
+      <p class="muted">Son gönderim: ${sh.lastPub ? ago(sh.lastPub) : 'henüz yok'}${sh.error ? ` · ⚠️ gönderilemedi (${esc(sh.error)})` : ''}${sh.dirty && !sh.error ? ' · bekleyen değişiklik var' : ''}</p>
+      <p class="muted">Kodu yalnızca güvendiğiniz kişilere verin: kodu bilen herkes bu bilgileri görebilir.</p>
+      <button class="btn danger block sm" data-action="stopShare">Paylaşımı durdur</button>
+    </div>`;
+}
+
 /* ---------- Başlat ---------- */
 if (!NATIVE && 'serviceWorker' in navigator && location.protocol.startsWith('http')) {
   navigator.serviceWorker.register('sw.js').catch(() => { });
 }
 render();
 initNative();
+shareMaybe();

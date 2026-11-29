@@ -1,5 +1,5 @@
 // Çevrimdışı çalışma için basit önbellek. Dosyaları değiştirince sürümü artırın.
-const CACHE = 'ilac-takip-v1';
+const CACHE = 'ilac-takip-v2';
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
 
 self.addEventListener('install', e => {
@@ -11,6 +11,7 @@ self.addEventListener('activate', e => {
 // Önce ağ, olmazsa önbellek: güncellemeler hemen gelir, internet yokken de açılır.
 self.addEventListener('fetch', e => {
   if (e.request.method !== 'GET') return;
+  if (new URL(e.request.url).origin !== self.location.origin) return; // ntfy.sh vb. dış istekler önbelleğe alınmaz
   e.respondWith(
     fetch(e.request).then(r => {
       const copy = r.clone();
